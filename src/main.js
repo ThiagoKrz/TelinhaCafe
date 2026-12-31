@@ -2,6 +2,10 @@ const { app, BrowserWindow, ipcMain, desktopCapturer, session, clipboard, native
 const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
+const { usesSystemPicker, nextSystemPickerSource, pickUpdateAsset } = require('./platform');
+
+const IS_LINUX = process.platform === 'linux';
+const SYSTEM_PICKER = usesSystemPicker(process.platform, process.env);
 
 // Os dados do app (nome, foto, chaves de host) ficam sempre em %APPDATA%\Telinha, mesmo com o
 // produto agora chamado "Telinha Café": assim quem atualiza não perde nada.
@@ -107,6 +111,7 @@ function createWindow() {
       sandbox: true,
       backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
+      additionalArguments: SYSTEM_PICKER ? ['--telinha-system-picker'] : [],
     },
   });
   win.removeMenu();
@@ -190,11 +195,12 @@ app.whenReady().then(() => {
     pendingShare = null;
     try {
       if (!sel) return callback({});
+      if (SYSTEM_PICKER) return callback({ video: nextSystemPickerSource() });
       const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
       const source = sources.find((s) => s.id === sel.id);
       if (!source) return callback({});
       const streams = { video: source };
-      if (sel.audio) streams.audio = 'loopback';
+      if (sel.audio && !IS_LINUX) streams.audio = 'loopback';
       callback(streams);
     } catch {
       callback({});
@@ -231,6 +237,7 @@ ipcMain.handle('app-info', () => ({
 }));
 
 ipcMain.handle('get-sources', async () => {
+  if (SYSTEM_PICKER) return []; // listar aqui já abriria o seletor do sistema
   const sources = await desktopCapturer.getSources({
     types: ['screen', 'window'],
     thumbnailSize: { width: 320, height: 180 },
@@ -410,6 +417,7 @@ async function displayFor(sourceId) {
 // Mostra a camada por cima do monitor que está sendo compartilhado.
 let overlaySource = null;
 ipcMain.handle('overlay-show', async (_e, sourceId) => {
+  if (IS_LINUX) return false; // sem setContentProtection no Linux, os ponteiros sairiam em dobro na transmissão
   if (overlayWin && !overlayWin.isDestroyed() && overlaySource === sourceId) return true;
   hideOverlay();
   const display = await displayFor(sourceId);
@@ -577,9 +585,7 @@ ipcMain.handle('check-update', async () => {
     const latest = String(data.tag_name || '').replace(/^v/i, '');
     const hasUpdate = latest && cmpSemver(latest, current) > 0;
     const assets = Array.isArray(data.assets) ? data.assets : [];
-    const wanted = portable
-      ? assets.find((a) => /portatil\.exe$/i.test(a.name || ''))
-      : assets.find((a) => /Setup.*\.exe$/i.test(a.name || ''));
+    const wanted = pickUpdateAsset(assets, { platform: process.platform, portable });
     return {
       ok: true,
       hasUpdate,
@@ -588,7 +594,7 @@ ipcMain.handle('check-update', async () => {
       releaseUrl: data.html_url || 'https://github.com/ThiagoKrz/TelinhaCafe/releases/latest',
       downloadUrl: wanted ? wanted.browser_download_url : null,
       assetName: wanted ? wanted.name : null,
-      canAutoInstall: !portable && !!(wanted && wanted.browser_download_url),
+      canAutoInstall: !IS_LINUX && !portable && !!(wanted && wanted.browser_download_url),
     };
   } catch (e) {
     return { ok: false, error: e && e.name === 'AbortError' ? 'timeout' : (e && e.message) || 'falhou', current };
@@ -601,7 +607,7 @@ let updating = false;
 ipcMain.handle('install-update', async (_e, { downloadUrl, assetName, releaseUrl } = {}) => {
   if (updating) return { ok: false, error: 'Atualização já em andamento.' };
   const portable = !!process.env.PORTABLE_EXECUTABLE_DIR;
-  if (portable || !downloadUrl || !/^https:\/\/github\.com\/ThiagoKrz\/TelinhaCafe\//i.test(downloadUrl)) {
+  if (IS_LINUX || portable || !downloadUrl || !/^https:\/\/github\.com\/ThiagoKrz\/TelinhaCafe\//i.test(downloadUrl)) {
     const target = downloadUrl || releaseUrl || 'https://github.com/ThiagoKrz/TelinhaCafe/releases/latest';
     if (/^https:\/\//i.test(target)) shell.openExternal(target);
     return { ok: true, openedBrowser: true };

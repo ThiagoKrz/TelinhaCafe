@@ -18,6 +18,11 @@ const PeerCtor = window.Peer || (window.peerjs && window.peerjs.Peer);
 // No APK do Android a ponte (mobile-shim.js) se identifica; lá não dá pra compartilhar a tela ainda
 // nem ser controlado, mas dá pra assistir, usar a câmera e controlar o PC dos outros.
 const IS_MOBILE = !!(window.telinha && window.telinha.platform === 'android');
+// No Linux ainda não dá pra mostrar ponteiros por cima da tela nem receber controle remoto.
+const IS_LINUX = !!(window.telinha && window.telinha.platform === 'linux');
+// Wayland: quem mostra a lista de telas e janelas é o próprio sistema, na hora de capturar.
+const SYSTEM_PICKER = !!(window.telinha && window.telinha.systemPicker);
+const SYSTEM_SOURCE_ID = 'system:picker';
 
 const DOOR_PREFIX = 'telinha-sala-';
 const PROTO = 3;
@@ -1706,6 +1711,27 @@ function renderHiddenBar() {
 
 /* ---------------------------------------------------------------- tela */
 
+// Com o seletor do sistema, getDisplayMedia responde antes de a pessoa escolher. Espera a primeira
+// imagem, pra só avisar a sala quando tiver o que mostrar. Se ela cancelar, a faixa termina.
+function waitSystemPicker(vt) {
+  return new Promise((resolve, reject) => {
+    const probe = document.createElement('video');
+    probe.muted = true;
+    const finish = (fn, arg) => {
+      vt.removeEventListener('ended', onEnded);
+      probe.onloadeddata = null;
+      probe.srcObject = null;
+      fn(arg);
+    };
+    const onEnded = () => finish(reject, new DOMException('Seleção cancelada', 'NotAllowedError'));
+    if (vt.readyState === 'ended') return onEnded();
+    vt.addEventListener('ended', onEnded);
+    probe.onloadeddata = () => finish(resolve);
+    probe.srcObject = new MediaStream([vt]);
+    probe.play().catch(() => {});
+  });
+}
+
 // Captura a fonte escolhida (e o áudio do sistema, se for o modo "completo").
 async function captureSource(sourceId, audioMode, q) {
   await telinha.selectSource({ id: sourceId, audio: audioMode === 'full' });
@@ -1714,12 +1740,19 @@ async function captureSource(sourceId, audioMode, q) {
     audio: audioMode === 'full',
   });
   const vt = stream.getVideoTracks()[0];
+  if (SYSTEM_PICKER) await waitSystemPicker(vt);
   vt.contentHint = q.fps >= 60 ? 'motion' : 'detail';
   vt.addEventListener('ended', () => {
     const s = state.local.screen;
     if (s && s.getVideoTracks()[0] === vt) stopScreen();
   });
   return { vt, loop: stream.getAudioTracks()[0] || null };
+}
+
+function captureFailed(e) {
+  // Fechar o seletor do sistema chega aqui como permissão negada: não é erro.
+  if (SYSTEM_PICKER && e.name === 'NotAllowedError') toast('Compartilhamento cancelado.');
+  else toast('Não consegui capturar essa tela: ' + e.message, 'error');
 }
 
 function audioModeLabel(mode, appTarget) {
@@ -1740,7 +1773,7 @@ async function startScreen(sel) {
   try {
     cap = await captureSource(sel.sourceId, sel.audioMode, q);
   } catch (e) {
-    toast('Não consegui capturar essa tela: ' + e.message, 'error');
+    captureFailed(e);
     return;
   }
   const sa = await ensureScreenAudio();
@@ -1772,7 +1805,7 @@ async function switchScreen(sel) {
   try {
     cap = await captureSource(sel.sourceId, sel.audioMode, q);
   } catch (e) {
-    toast('Não consegui capturar essa tela: ' + e.message, 'error');
+    captureFailed(e);
     return;
   }
   if (state.local.screen !== stream) { cap.vt.stop(); return; }
@@ -2120,7 +2153,7 @@ async function applyScreenAudio(sel, loopTrack) {
   }
   if (mode === 'full') {
     if (!loopTrack) {
-      toast('O Windows não entregou o áudio do sistema. Compartilhando só a imagem.', 'error');
+      toast('O sistema não entregou o áudio do sistema. Compartilhando só a imagem.', 'error');
       return false;
     }
     sa.loopTrack = loopTrack;
@@ -2488,7 +2521,7 @@ function toggleAnnotAllow() {
 }
 
 function sharingWholeScreen() {
-  return !!(state.local.screen && state.screenSel && String(state.screenSel.sourceId).startsWith('screen:'));
+  return !!(!IS_LINUX && state.local.screen && state.screenSel && String(state.screenSel.sourceId).startsWith('screen:'));
 }
 
 // A camada por cima da tela aparece se tiver anotação liberada ou algo de controle acontecendo.
@@ -2508,7 +2541,7 @@ async function updateOverlay() {
 
 function onCtrlRequest(p) {
   if (!sharingWholeScreen() || !state.ctrlAllow) {
-    send(p, { t: 'ctrl-deny', reason: !state.ctrlAllow ? `${state.name} não está aceitando pedidos de controle.` : 'O controle só funciona quando a pessoa compartilha a tela inteira.' });
+    send(p, { t: 'ctrl-deny', reason: !state.ctrlAllow ? `${state.name} não está aceitando pedidos de controle.` : (IS_LINUX ? `${state.name} está no Linux, que ainda não aceita controle remoto.` : 'O controle só funciona quando a pessoa compartilha a tela inteira.') });
     return;
   }
   if (state.ctrl.granted === p.id) { send(p, { t: 'ctrl-grant' }); return; }
@@ -3819,6 +3852,8 @@ function renderSettings() {
     prefs.appendChild(switchRow('Deixar os amigos apontarem na minha tela', 'Ponteiro, marcações e riscos em cima da tela que você compartilha.', state.annotAllow, (v) => {
       if (v !== state.annotAllow) toggleAnnotAllow();
     }));
+  }
+  if (!IS_MOBILE && !IS_LINUX) {
     prefs.appendChild(switchRow('Permitir pedidos de controle da minha tela', 'Os amigos podem pedir pra usar seu mouse e teclado. Você sempre precisa aceitar, e Ctrl+Alt+X corta na hora.', state.ctrlAllow, toggleCtrlAllow));
     prefs.appendChild(switchRow('Mostrar reações por cima da tela', 'Mostra os emojis que os amigos mandam na camada transparente sobre o seu monitor.', state.overlayReactions, (v) => {
       state.overlayReactions = v;
@@ -4125,13 +4160,20 @@ async function openPicker(mode = 'start') {
     opt.querySelector('input').disabled = !probe.ok;
     opt.classList.toggle('disabled', !probe.ok);
   }
+  if (IS_LINUX) {
+    const full = document.querySelector('input[name=audioMode][value=full]');
+    full.disabled = !probe.ok;
+    full.closest('.radio').classList.toggle('disabled', !probe.ok);
+  }
   $('#noDiscordHint').textContent = probe.ok
     ? 'Todo mundo ouve o PC, menos a call. Sem eco.'
+    : IS_LINUX ? probe.error
     : 'Indisponível neste Windows (precisa de Windows 11 ou Windows 10 atualizado).';
 
   const prev = mode === 'switch' && state.screenSel ? state.screenSel : null;
   let audioMode = prev ? prev.audioMode : loadPref('audioMode', probe.ok ? 'nodiscord' : 'none');
   if ((audioMode === 'nodiscord' || audioMode === 'exclude' || audioMode === 'app') && !probe.ok) audioMode = 'none';
+  if (audioMode === 'full' && IS_LINUX && !probe.ok) audioMode = 'none';
   document.querySelector(`input[name=audioMode][value=${audioMode}]`).checked = true;
 
   $('#qualitySelect').value = state.quality;
@@ -4152,7 +4194,7 @@ async function loadAudioApps(keep) {
 
 function renderAppOptions(current) {
   const sel = $('#appSelect');
-  const isWindow = picker.selected && picker.selected.startsWith('window:');
+  const isWindow = !IS_LINUX && picker.selected && picker.selected.startsWith('window:');
   sel.innerHTML = '';
   if (isWindow) {
     const o = document.createElement('option');
@@ -4200,6 +4242,14 @@ function renderAppOptions(current) {
 function renderSources() {
   const grid = $('#sourceGrid');
   grid.innerHTML = '';
+  $('#picker .tabs').classList.toggle('hidden', SYSTEM_PICKER);
+  grid.classList.toggle('system', SYSTEM_PICKER);
+  if (SYSTEM_PICKER) {
+    grid.innerHTML = '<p class="muted">Ao continuar, o sistema pergunta qual tela ou janela você quer mostrar.</p>';
+    picker.selected = SYSTEM_SOURCE_ID;
+    $('#pickerShare').disabled = false;
+    return;
+  }
   const list = picker.sources.filter((s) => (picker.tab === 'screen') === s.isScreen);
   if (!list.length) {
     grid.innerHTML = '<p class="muted">Nada encontrado.</p>';

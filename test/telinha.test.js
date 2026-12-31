@@ -11,6 +11,24 @@ const keymap = require('../src/renderer/lib/keymap.js');
 const net = require('../src/renderer/lib/net.js');
 const stats = require('../src/renderer/lib/stats.js');
 const chatUtils = require('../src/renderer/lib/chat-utils.js');
+const platform = require('../src/platform.js');
+
+test('platform: seletor do sistema só no Wayland, recursos e arquivo de atualização', () => {
+  const way = { XDG_SESSION_TYPE: 'wayland', WAYLAND_DISPLAY: 'wayland-0' };
+  assert.equal(platform.usesSystemPicker('linux', way), true);
+  assert.equal(platform.usesSystemPicker('linux', { XDG_SESSION_TYPE: 'x11', DISPLAY: ':0' }), false);
+  assert.equal(platform.usesSystemPicker('win32', way), false);
+
+  assert.notEqual(platform.nextSystemPickerSource().id, platform.nextSystemPickerSource().id);
+
+  assert.equal(platform.mergeFeatures('', ['A', 'B']), 'A,B');
+  assert.equal(platform.mergeFeatures('X,A', ['A', 'B']), 'X,A,B');
+
+  const win = [{ name: 'TelinhaCafe-1.4.0-portatil.exe' }, { name: 'TelinhaCafe-1.4.0.apk' }, { name: 'TelinhaCafe-Setup-1.4.0.exe' }];
+  assert.equal(platform.pickUpdateAsset(win, { platform: 'win32', portable: false }).name, 'TelinhaCafe-Setup-1.4.0.exe');
+  assert.equal(platform.pickUpdateAsset(win, { platform: 'win32', portable: true }).name, 'TelinhaCafe-1.4.0-portatil.exe');
+  assert.equal(platform.pickUpdateAsset(win, { platform: 'linux', portable: false }), null);
+});
 
 test('prefs: memória segura, JSON corrompido e sanitização', () => {
   prefs.savePref('testKey', 'valor123');
