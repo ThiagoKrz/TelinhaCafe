@@ -1734,10 +1734,11 @@ function waitSystemPicker(vt) {
 
 // Captura a fonte escolhida (e o áudio do sistema, se for o modo "completo").
 async function captureSource(sourceId, audioMode, q) {
-  await telinha.selectSource({ id: sourceId, audio: audioMode === 'full' });
+  const loopback = audioMode === 'full' && !IS_LINUX; // no Linux o som completo também vem do capturador
+  await telinha.selectSource({ id: sourceId, audio: loopback });
   const stream = await navigator.mediaDevices.getDisplayMedia({
     video: { width: { max: q.w }, height: { max: q.h }, frameRate: { ideal: q.fps, max: q.fps } },
-    audio: audioMode === 'full',
+    audio: loopback,
   });
   const vt = stream.getVideoTracks()[0];
   if (SYSTEM_PICKER) await waitSystemPicker(vt);
@@ -2151,7 +2152,7 @@ async function applyScreenAudio(sel, loopTrack) {
     if (loopTrack) loopTrack.stop();
     return false;
   }
-  if (mode === 'full') {
+  if (mode === 'full' && !IS_LINUX) {
     if (!loopTrack) {
       toast('O sistema não entregou o áudio do sistema. Compartilhando só a imagem.', 'error');
       return false;
@@ -2176,7 +2177,7 @@ async function applyScreenAudio(sel, loopTrack) {
     node.port.postMessage(buf, [buf]);
   });
 
-  const opts = mode === 'nodiscord' ? { mode: 'nodiscord' }
+  const opts = mode === 'nodiscord' || mode === 'full' ? { mode }
     : mode === 'exclude' ? { mode: 'exclude', pid: Number(sel.excludePid) }
     : sel.appTarget === 'window' ? { mode: 'window', sourceId: sel.sourceId }
     : { mode: 'app', pid: Number(sel.appTarget) };
@@ -2190,6 +2191,8 @@ async function applyScreenAudio(sel, loopTrack) {
     toast(res.target === 'discord'
       ? 'Som do PC ligado. O Discord ficou de fora.'
       : 'Som do PC ligado. O Discord não está aberto; se abrir, ele sai do áudio automaticamente.');
+  } else if (mode === 'full') {
+    toast('Som do PC completo ligado.');
   } else if (mode === 'exclude') {
     toast('Som do PC ligado, excluindo o app escolhido.');
   } else {

@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
 const { usesSystemPicker, nextSystemPickerSource, pickUpdateAsset } = require('./platform');
+const linuxAudio = require('./audio-linux');
 
 const IS_LINUX = process.platform === 'linux';
 const SYSTEM_PICKER = usesSystemPicker(process.platform, process.env);
@@ -19,6 +20,8 @@ let trayState = { sharing: false, paused: false, controlling: false };
 let overlayWin = null;       // camada transparente com os ponteiros dos amigos, por cima da tela compartilhada
 let pendingShare = null;     // { id, audio } escolhido no seletor, usado pelo getDisplayMedia
 let audioProc = null;
+let linuxCapture = null;     // captura de áudio no Linux: { stop }
+let audioSeq = 0;            // invalida as capturas pedidas antes da atual
 let pendingDeepLink = null;
 
 function extractRoomCodeFromArgs(argv) {
@@ -289,6 +292,7 @@ ipcMain.handle('copy-image', (_e, dataUrl) => {
 let probeResult = null;
 ipcMain.handle('probe-audio', () => {
   if (probeResult) return probeResult;
+  if (IS_LINUX) return (probeResult = linuxAudio.probe());
   probeResult = new Promise((resolve) => {
     const exe = helperPath();
     if (process.platform !== 'win32' || !fs.existsSync(exe)) {
@@ -304,7 +308,9 @@ ipcMain.handle('probe-audio', () => {
 });
 
 // Programas com sessão de áudio (pra opção "só o som de um app").
+const ownPids = () => new Set(app.getAppMetrics().map((m) => m.pid));
 ipcMain.handle('list-audio-apps', () => new Promise((resolve) => {
+  if (IS_LINUX) return linuxAudio.listApps(ownPids()).then(resolve, () => resolve([]));
   const exe = helperPath();
   if (!fs.existsSync(exe)) return resolve([]);
   execFile(exe, ['--list-sessions', '--self-pid', String(process.pid)], { timeout: 10000, windowsHide: true, encoding: 'utf8' }, async (_err, stdout) => {
@@ -325,6 +331,11 @@ ipcMain.handle('list-audio-apps', () => new Promise((resolve) => {
 }));
 
 function stopAudio() {
+  audioSeq += 1;
+  if (linuxCapture) {
+    linuxCapture.stop();
+    linuxCapture = null;
+  }
   if (audioProc) {
     try { audioProc.stdin.end(); } catch {}
     try { audioProc.kill(); } catch {}
@@ -333,8 +344,29 @@ function stopAudio() {
 }
 
 // opts: { mode: 'nodiscord' } | { mode: 'app', pid } | { mode: 'window', sourceId: 'window:HWND:0' }
+async function startLinuxAudio(opts) {
+  const seq = audioSeq;
+  try {
+    const res = await linuxAudio.start({ mode: String(opts.mode), pid: Number(opts.pid) || 0 }, {
+      onData: (buf) => { if (seq === audioSeq) sendToRenderer('audio-data', buf); },
+      onStatus: (st) => { if (seq === audioSeq) sendToRenderer('audio-status', st); },
+      getOwnPids: ownPids,
+    });
+    if (!res.ok) return res;
+    if (seq !== audioSeq) {
+      res.stop();
+      return { ok: false, error: 'cancelado' };
+    }
+    linuxCapture = res;
+    return { ok: true, target: res.target };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'falhou' };
+  }
+}
+
 ipcMain.handle('audio-start', (_e, opts = {}) => {
   stopAudio();
+  if (IS_LINUX) return startLinuxAudio(opts);
   return new Promise((resolve) => {
     const exe = helperPath();
     if (!fs.existsSync(exe)) return resolve({ ok: false, error: 'AudioCap.exe não encontrado' });

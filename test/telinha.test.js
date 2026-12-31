@@ -13,6 +13,44 @@ const stats = require('../src/renderer/lib/stats.js');
 const chatUtils = require('../src/renderer/lib/chat-utils.js');
 const platform = require('../src/platform.js');
 
+const linuxAudio = require('../src/audio-linux.js');
+
+test('audio-linux: escolhe os apps certos e liga só o que falta', () => {
+  const T = 'PipeWire:Interface:';
+  const node = (id, props, state = 'running') => ({ id, type: T + 'Node', info: { state, props: { 'media.class': 'Stream/Output/Audio', ...props } } });
+  const port = (id, n, ch, direction = 'output') => ({ id, type: T + 'Port', info: { direction, props: { 'node.id': n, 'audio.channel': ch } } });
+  const app = (name, pid, exe = name) => ({ 'application.name': name, 'application.process.binary': exe, 'application.process.id': pid });
+  const objs = [
+    node(10, app('vesktop', 100)), port(11, 10, 'FL'), port(12, 10, 'FR'),
+    node(20, app('Spotify', 200)), port(21, 20, 'FL'), port(22, 20, 'FR'),
+    { id: 29, type: T + 'Client', info: { props: app('Firefox', 300) } },
+    node(30, { 'node.name': 'Firefox', 'client.id': 29 }, 'idle'), port(31, 30, 'MONO'),
+    node(40, app('Chromium', 400, 'electron')), port(41, 40, 'FL'),
+    node(50, app('WEBRTC VoiceEngine', 500, 'electron')),
+    node(60, { 'node.name': 'ee_output', 'node.link-group': 'x' }),
+    node(70, { 'media.class': 'Stream/Input/Audio', 'node.name': 'rec' }), port(71, 70, 'FL', 'input'), port(72, 70, 'FR', 'input'),
+    { id: 90, type: T + 'Link', info: { 'output-port-id': 21, 'input-port-id': 71 } },
+  ];
+  const s = linuxAudio.listStreams(objs);
+  assert.deepEqual(s.map((x) => [x.name, x.pid, x.isCall, x.active]), [['vesktop', 100, true, true], ['Spotify', 200, false, true], ['Firefox', 300, false, false], ['Chromium', 400, false, true], ['WEBRTC VoiceEngine', 500, true, true]]);
+  const pick = (mode, target) => linuxAudio.pickStreams(s, { mode, target, ownPids: new Set([400]) }).map((x) => x.id);
+  assert.deepEqual(pick('nodiscord'), [20, 30]);
+  assert.deepEqual(pick('full'), [10, 20, 30, 50]);
+  assert.deepEqual(pick('app', { pid: 999, name: 'Spotify', exe: 'Spotify' }), [20]); // reaberto com outro PID
+  assert.deepEqual(pick('app', null), []);
+  assert.deepEqual(pick('exclude', { pid: 200 }), [10, 30, 50]);
+  const links = linuxAudio.missingLinks(objs, linuxAudio.pickStreams(s, { mode: 'nodiscord', ownPids: new Set([400]) }), 70);
+  assert.deepEqual(links, ['22:72', '31:71', '31:72']);
+
+  let last;
+  const feed = linuxAudio.createDumpParser((o) => { last = o; });
+  const text = JSON.stringify([{ id: 1, info: { a: 1 } }, { id: 2, info: {} }], null, 2) + '\n';
+  feed(text.slice(0, 20));
+  assert.equal(last, undefined);
+  feed(text.slice(20) + JSON.stringify([{ id: 2, info: null }], null, 2) + '\n');
+  assert.deepEqual(last.map((o) => o.id), [1]);
+});
+
 test('platform: seletor do sistema só no Wayland, recursos e arquivo de atualização', () => {
   const way = { XDG_SESSION_TYPE: 'wayland', WAYLAND_DISPLAY: 'wayland-0' };
   assert.equal(platform.usesSystemPicker('linux', way), true);
