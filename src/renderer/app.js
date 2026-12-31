@@ -412,7 +412,10 @@ function updateRoom(mutate) {
 }
 
 function applyRoomEffects() {
-  if (state.peer) state.peer.options.config = { ...(state.peer.options.config || {}), iceServers: iceServers() };
+  // A porta também: senão um TURN salvo com a sala aberta não vale pra quem ainda vai entrar.
+  for (const peer of [state.peer, state.door.peer]) {
+    if (peer) peer.options.config = { ...(peer.options.config || {}), iceServers: iceServers() };
+  }
   // Eu fui bloqueado? Para o que estiver transmitindo.
   if (!canShareMe() && (state.local.screen || state.local.camera)) {
     stopScreen();
