@@ -2,11 +2,19 @@ const { app, BrowserWindow, ipcMain, desktopCapturer, session, clipboard, native
 const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
-const { usesSystemPicker, nextSystemPickerSource, pickUpdateAsset } = require('./platform');
+const { usesSystemPicker, nextSystemPickerSource, mergeFeatures, pickUpdateAsset } = require('./platform');
 const linuxAudio = require('./audio-linux');
 
 const IS_LINUX = process.platform === 'linux';
 const SYSTEM_PICKER = usesSystemPicker(process.platform, process.env);
+
+// No Linux, a codificação na placa de vídeo (VA-API) precisa ser ativada no Chromium. O defeito dele
+// com placas AMD é corrigido em renderer/lib/h264-fix.js. TELINHA_GPU=0 usa só o processador.
+const GPU_ENCODE = IS_LINUX && process.env.TELINHA_GPU !== '0';
+if (GPU_ENCODE) {
+  app.commandLine.appendSwitch('enable-features', mergeFeatures(
+    app.commandLine.getSwitchValue('enable-features'), ['AcceleratedVideoEncoder', 'VaapiVideoEncoder']));
+}
 
 // Os dados do app (nome, foto, chaves de host) ficam sempre em %APPDATA%\Telinha, mesmo com o
 // produto agora chamado "Telinha Café": assim quem atualiza não perde nada.
@@ -114,7 +122,10 @@ function createWindow() {
       sandbox: true,
       backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
-      additionalArguments: SYSTEM_PICKER ? ['--telinha-system-picker'] : [],
+      additionalArguments: [
+        ...(SYSTEM_PICKER ? ['--telinha-system-picker'] : []),
+        ...(GPU_ENCODE ? ['--telinha-gpu-encode'] : []),
+      ],
     },
   });
   win.removeMenu();

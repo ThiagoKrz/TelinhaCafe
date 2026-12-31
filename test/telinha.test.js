@@ -12,6 +12,7 @@ const net = require('../src/renderer/lib/net.js');
 const stats = require('../src/renderer/lib/stats.js');
 const chatUtils = require('../src/renderer/lib/chat-utils.js');
 const platform = require('../src/platform.js');
+const { fixKeyFrame } = require('../src/renderer/lib/h264-fix.js');
 
 const linuxAudio = require('../src/audio-linux.js');
 
@@ -49,6 +50,33 @@ test('audio-linux: escolhe os apps certos e liga só o que falta', () => {
   assert.equal(last, undefined);
   feed(text.slice(20) + JSON.stringify([{ id: 2, info: null }], null, 2) + '\n');
   assert.deepEqual(last.map((o) => o.id), [1]);
+});
+
+const { gpuSlots, preferCpuH264 } = require('../src/renderer/lib/encoders.js');
+
+test('encoders: limite da placa de vídeo e oferta só pro processador', () => {
+  assert.equal(gpuSlots({ w: 1920, h: 1080, fps: 60 }), 2);
+  assert.equal(gpuSlots({ w: 1920, h: 1080, fps: 30 }), 4);
+  assert.equal(gpuSlots({ w: 2560, h: 1440, fps: 60 }), 1);
+  const sdp = ['m=video 9 UDP/TLS/RTP/SAVPF 96 102 103 104 105', 'a=rtpmap:96 VP8/90000',
+    'a=rtpmap:102 H264/90000', 'a=fmtp:102 packetization-mode=1;profile-level-id=42001f', 'a=rtpmap:103 rtx/90000', 'a=fmtp:103 apt=102',
+    'a=rtpmap:104 H264/90000', 'a=fmtp:104 packetization-mode=0;profile-level-id=42001f', 'a=rtpmap:105 rtx/90000', 'a=fmtp:105 apt=104', ''].join('\r\n');
+  const out = preferCpuH264(sdp);
+  assert.match(out, /^m=video 9 UDP\/TLS\/RTP\/SAVPF 96 104 105\r\n/);
+  assert.doesNotMatch(out, /:10[23] /);
+  const only1 = sdp.replace('packetization-mode=0', 'packetization-mode=1');
+  assert.equal(preferCpuH264(only1), only1);
+});
+
+test('h264-fix: SPS/PPS voltam pra frente do quadro-chave', () => {
+  const sps = [0, 0, 0, 1, 0x67, 1, 2], pps = [0, 0, 0, 1, 0x68, 3], idr = [0, 0, 0, 1, 0x65, 9, 8, 7], idr2 = [0, 0, 1, 0x65, 6];
+  const good = new Uint8Array([...sps, ...pps, ...idr]);
+  assert.equal(fixKeyFrame(good), good);
+  assert.deepEqual([...fixKeyFrame(new Uint8Array([...idr, ...sps, ...pps]))], [...good]);
+  assert.deepEqual([...fixKeyFrame(new Uint8Array([...idr, ...idr2, ...sps, ...pps]))], [...sps, ...pps, ...idr, ...idr2]);
+  assert.equal(fixKeyFrame(new Uint8Array([21, 245, 192, ...sps, ...pps])), null);
+  assert.equal(fixKeyFrame(new Uint8Array(idr)), null);
+  assert.equal(fixKeyFrame(new Uint8Array()), null);
 });
 
 test('platform: seletor do sistema só no Wayland, recursos e arquivo de atualização', () => {

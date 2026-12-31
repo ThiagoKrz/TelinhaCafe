@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('telinha', {
   platform: process.platform,
+  gpuEncode: process.argv.includes('--telinha-gpu-encode'),
   systemPicker: process.argv.includes('--telinha-system-picker'),
   appInfo: () => ipcRenderer.invoke('app-info'),
   getSources: () => ipcRenderer.invoke('get-sources'),

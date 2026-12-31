@@ -43,7 +43,7 @@ const {
   flipFirst, iceFlag, answerWaits, cleanTurn,
   cleanSignalServer, formatSignalServer, buildPeerOptions, backoffDelay,
   collectPcStats, UploadHealthMonitor, runNetworkDiagnostic,
-  splitChatLinks, isValidChatImage,
+  splitChatLinks, isValidChatImage, gpuSlots, preferCpuH264,
 } = window.TelinhaLib;
 
 // Quem bate primeiro numa conexão nova faz diferença: alguns roteadores/CGNAT trocam a porta de
@@ -1009,7 +1009,7 @@ function renderTelemetryTable(el) {
       `${arrow} ${r.peer} (${what})`,
       res,
       r.kbps ? `${r.kbps} kbps` : '',
-      r.codec,
+      r.encoder ? `${r.codec} na ${r.encoder}` : r.codec,
       r.lossPct > 0 ? `perda ${r.lossPct}%` : '',
       r.rttMs != null ? `${r.rttMs} ms` : '',
       r.route,
@@ -1539,19 +1539,61 @@ function applySenderParams(pc, kind) {
   }
 }
 
+// Linux: a placa de vídeo atende até gpuSlots() pessoas e o processador atende o resto.
+let gpuOk = !!telinha.gpuEncode && typeof RTCRtpScriptTransform !== 'undefined';
+
+function gpuHasRoomFor(p) {
+  if (!gpuOk) return false;
+  let used = 0;
+  for (const o of state.peers.values()) if (o !== p && o.out.screen && o.out.screen.usesGpu) used += 1;
+  return used < gpuSlots(QUALITY[state.quality]);
+}
+
+// Refaz a chamada de quem passou do limite (a qualidade subiu, ou a placa parou de funcionar).
+function rebalanceEncoders() {
+  if (!telinha.gpuEncode) return;
+  let left = gpuOk ? gpuSlots(QUALITY[state.quality]) : 0;
+  for (const p of state.peers.values()) {
+    if (!p.out.screen || !p.out.screen.usesGpu) continue;
+    if (left > 0) left -= 1;
+    else callPeer(p, 'screen');
+  }
+}
+
+// Conserta o H.264 da placa de vídeo (ver lib/h264-fix.js). Um worker serve pra todos.
+let h264Worker = null;
+function repairGpuVideo(pc) {
+  if (!h264Worker) {
+    h264Worker = new Worker('lib/h264-fix.js');
+    h264Worker.onmessage = (e) => {
+      if (e.data !== 'gpu-broken' || !gpuOk) return;
+      gpuOk = false;
+      console.warn('A placa de vídeo não gerou um vídeo válido; codificando no processador.');
+      rebalanceEncoders();
+    };
+  }
+  for (const sender of pc.getSenders()) {
+    if (sender.track && sender.track.kind === 'video') sender.transform = new RTCRtpScriptTransform(h264Worker);
+  }
+}
+
 function callPeer(p, kind, retry = true, first = undefined) {
   const stream = state.local[kind];
   if (!stream || !p.ready || !state.peer || p.unsub[kind]) return;
   if (p.out[kind]) { try { p.out[kind].close(); } catch {} }
   const order = first || firstGuess(p);
+  const usesGpu = kind === 'screen' && gpuHasRoomFor(p);
+  const transform = makeSdpTransform(kbpsFor(kind));
   const call = state.peer.call(p.id, stream, {
     metadata: { room: state.code, kind, kbps: kbpsFor(kind), ice: iceFlag(order), r: retry ? undefined : 1 },
-    sdpTransform: makeSdpTransform(kbpsFor(kind)),
+    sdpTransform: telinha.gpuEncode && !usesGpu ? (sdp) => transform(preferCpuH264(sdp)) : transform,
   });
   if (!call) return;
+  call.usesGpu = usesGpu;
   p.out[kind] = call;
   const pc = call.peerConnection;
   if (pc) {
+    if (usesGpu) repairGpuVideo(pc);
     pc.addEventListener('connectionstatechange', () => {
       if (pc.connectionState === 'connected') {
         applySenderParams(pc, kind);
@@ -2037,6 +2079,7 @@ async function changeLiveQuality(key) {
   for (const p of state.peers.values()) {
     if (p.out.screen && p.out.screen.peerConnection) applySenderParams(p.out.screen.peerConnection, 'screen');
   }
+  rebalanceEncoders();
   toast('Qualidade: ' + q.label);
 }
 
@@ -4300,6 +4343,9 @@ function updateQualityHint() {
   $('#qualityHint').textContent = viewers > 0
     ? `Usa ~${per} Mbps de upload por pessoa assistindo (${viewers} agora ≈ ${(per * viewers).toFixed(1)} Mbps).`
     : `Usa ~${per} Mbps de upload por pessoa assistindo.`;
+  if (telinha.gpuEncode && viewers > gpuSlots(q) + 1 && q.fps >= 60) {
+    $('#qualityHint').textContent += ' Com tanta gente assistindo, 1080p · 30 fps pesa bem menos no seu PC.';
+  }
 }
 
 function closePicker() {

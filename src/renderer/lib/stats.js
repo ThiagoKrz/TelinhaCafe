@@ -72,6 +72,7 @@
         width: v ? (v.frameWidth || 0) : 0,
         height: v ? (v.frameHeight || 0) : 0,
         codec,
+        encoder: outVideo && typeof outVideo.powerEfficientEncoder === 'boolean' ? (outVideo.powerEfficientEncoder ? 'GPU' : 'CPU') : '',
         route,
         rttMs,
         lossPct,
