@@ -4,8 +4,11 @@ const fs = require('fs');
 const { spawn, execFile } = require('child_process');
 const { usesSystemPicker, nextSystemPickerSource, mergeFeatures, pickUpdateAsset } = require('./platform');
 const linuxAudio = require('./audio-linux');
+const linuxMenu = require('./linux-menu');
 
 const IS_LINUX = process.platform === 'linux';
+const APPIMAGE = IS_LINUX && app.isPackaged ? process.env.APPIMAGE : null; // caminho do AppImage aberto
+const MENU_ICON = path.join(__dirname, 'renderer', 'icon.png');
 const SYSTEM_PICKER = usesSystemPicker(process.platform, process.env);
 
 // No Linux, a codificação na placa de vídeo (VA-API) precisa ser ativada no Chromium. O defeito dele
@@ -185,9 +188,9 @@ function updateTrayMenu() {
 }
 
 function ensureTray() {
-  if (tray || process.platform !== 'win32') return;
+  if (tray || (process.platform !== 'win32' && !IS_LINUX)) return;
   try {
-    const icon = nativeImage.createFromPath(path.join(__dirname, 'renderer', 'icon.png')).resize({ width: 16, height: 16 });
+    const icon = nativeImage.createFromPath(path.join(__dirname, 'renderer', 'icon.png')).resize(IS_LINUX ? { width: 32, height: 32 } : { width: 16, height: 16 });
     tray = new Tray(icon);
     tray.on('click', () => {
       if (!win) return;
@@ -201,7 +204,9 @@ function ensureTray() {
 
 app.whenReady().then(() => {
   try {
-    if (app.isPackaged) app.setAsDefaultProtocolClient('telinha');
+    // No Linux os links telinha:// dependem da entrada no menu (ver linux-menu.js).
+    if (APPIMAGE) linuxMenu.refresh(APPIMAGE, MENU_ICON);
+    else if (app.isPackaged && !IS_LINUX) app.setAsDefaultProtocolClient('telinha');
   } catch {}
   // getDisplayMedia no renderer cai aqui; entregamos a fonte escolhida no nosso seletor.
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
@@ -244,6 +249,19 @@ ipcMain.on('tray-state', (_e, st) => {
 function sendToRenderer(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
+
+ipcMain.handle('menu-entry', (_e, on) => {
+  if (!APPIMAGE) return { available: false };
+  try {
+    if (on === true) {
+      linuxMenu.install(APPIMAGE, MENU_ICON);
+      app.setAsDefaultProtocolClient('telinha');
+    } else if (on === false) linuxMenu.remove();
+    return { available: true, installed: linuxMenu.isInstalled() };
+  } catch (e) {
+    return { available: true, installed: linuxMenu.isInstalled(), error: (e && e.message) || 'falhou' };
+  }
+});
 
 ipcMain.handle('app-info', () => ({
   version: app.getVersion(),

@@ -52,6 +52,34 @@ test('audio-linux: escolhe os apps certos e liga só o que falta', () => {
   assert.deepEqual(last.map((o) => o.id), [1]);
 });
 
+const os = require('node:os');
+const linuxMenu = require('../src/linux-menu.js');
+
+test('linux-menu: cria, atualiza e remove só o próprio atalho', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'telinha-menu-'));
+  const icon = path.join(__dirname, '..', 'src', 'renderer', 'icon.png');
+  const file = linuxMenu.paths(base).desktop;
+  try {
+    linuxMenu.refresh('/a/v1.AppImage', icon, base);
+    assert.equal(fs.existsSync(file), false); // não cria sem a pessoa pedir
+    linuxMenu.install('/a/v1.AppImage', icon, base);
+    assert.equal(linuxMenu.isInstalled(base), true);
+    linuxMenu.refresh('/a/v2.AppImage', icon, base);
+    assert.match(fs.readFileSync(file, 'utf8'), /^Exec="\/a\/v2\.AppImage" %U$/m);
+    linuxMenu.remove(base);
+    assert.equal(fs.existsSync(file), false);
+    fs.writeFileSync(file, '[Desktop Entry]\nName=Meu\n');
+    assert.throws(() => linuxMenu.install('/a/v2.AppImage', icon, base));
+    linuxMenu.remove(base);
+    assert.equal(fs.existsSync(file), true);
+  } finally {
+    fs.rmSync(base, { recursive: true });
+  }
+  assert.match(linuxMenu.desktopEntry('/a b/100%$x.AppImage'), /^Exec="\/a b\/100%%\\\\\$x\.AppImage" %U$/m);
+  assert.deepEqual(linuxAudio.systemEnv({ APPDIR: '/tmp/.mount', LD_LIBRARY_PATH: '/tmp/.mount/usr/lib' }), { APPDIR: '/tmp/.mount' });
+  assert.equal(require('../package.json').desktopName, 'telinha-cafe.desktop');
+});
+
 const { gpuSlots, preferCpuH264 } = require('../src/renderer/lib/encoders.js');
 
 test('encoders: limite da placa de vídeo e oferta só pro processador', () => {

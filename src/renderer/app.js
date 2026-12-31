@@ -149,6 +149,7 @@ const $ = (sel) => document.querySelector(sel);
 const state = {
   appVersion: '0.0.0',
   portable: false,
+  menuEntry: null,             // Linux: { available, installed } do atalho no menu de aplicativos
   name: '',
   avatar: loadPref('avatar', ''),
   clientId: getClientId(),
@@ -3906,6 +3907,14 @@ function renderSettings() {
       savePref('overlayReactions', v ? '1' : '0');
     }));
   }
+  if (state.menuEntry && state.menuEntry.available) {
+    prefs.appendChild(switchRow('Mostrar no menu de aplicativos', 'Cria um atalho pro Telinha e faz os links telinha:// abrirem aqui.', state.menuEntry.installed, async (v) => {
+      state.menuEntry = await telinha.menuEntry(v);
+      if (state.menuEntry.error) toast('Não deu pra mudar o atalho: ' + state.menuEntry.error, 'error');
+      else toast(state.menuEntry.installed ? 'Telinha adicionado ao menu de aplicativos.' : 'Telinha removido do menu de aplicativos.');
+      renderSettings();
+    }));
+  }
   body.appendChild(prefs);
 
   // Cores do ponteiro e do desenho
@@ -4389,6 +4398,7 @@ async function init() {
     const info = await telinha.appInfo();
     state.appVersion = info.version;
     state.portable = info.portable;
+    if (IS_LINUX) state.menuEntry = await telinha.menuEntry();
   } catch {}
   $('#versionText').textContent = 'v' + state.appVersion;
 

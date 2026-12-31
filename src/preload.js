@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('telinha', {
   gpuEncode: process.argv.includes('--telinha-gpu-encode'),
   systemPicker: process.argv.includes('--telinha-system-picker'),
   appInfo: () => ipcRenderer.invoke('app-info'),
+  menuEntry: (on) => ipcRenderer.invoke('menu-entry', on),
   getSources: () => ipcRenderer.invoke('get-sources'),
   selectSource: (sel) => ipcRenderer.invoke('select-source', sel),
   probeAudio: () => ipcRenderer.invoke('probe-audio'),
