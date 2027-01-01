@@ -13,6 +13,7 @@ Compartilhamento de tela e câmera entre amigos (até 6 pessoas), direto P2P via
 - **`TelinhaCafe-1.4.0-portatil.exe`**: roda sem instalar (demora uns segundos a mais pra abrir).
 - **`TelinhaCafe-1.4.0.apk`** (Android 7+): entra nas mesmas salas do PC. Ao instalar, permita "instalar apps de
   fontes desconhecidas".
+- **`TelinhaCafe-1.4.0.AppImage`** (Linux): veja a seção [No Linux](#-no-linux).
 - Na 1ª vez o Windows pode mostrar "O Windows protegeu o computador" → **Mais informações → Executar assim mesmo**
   (o app não é assinado).
 - **Todo mundo da sala precisa da mesma versão.** Se não for, o app avisa quem precisa atualizar.
@@ -30,6 +31,18 @@ Compartilhamento de tela e câmera entre amigos (até 6 pessoas), direto P2P via
 - **Controlar o PC pelo celular**: tocar = clique, segurar = botão direito, arrastar = arrastar, dois dedos = rolar,
   e o botão ⌨ abre o teclado (digita no PC, com acentos no padrão ABNT2).
 - **Compartilhar a tela do celular**: toque em **Compartilhar tela** e aceite a permissão do Android pra transmitir sua tela pra sala.
+
+### 🐧 No Linux
+- Dê permissão de execução ao arquivo (`chmod +x TelinhaCafe-*.AppImage`) e abra com dois cliques.
+- Pra ter ícone no menu e abrir links `telinha://`: entre numa sala e ligue **⚙ Configurações → Mostrar no menu de
+  aplicativos**. Desligar remove o atalho.
+- **Tela**: no Wayland quem pergunta qual tela ou janela mostrar é o próprio sistema, depois de escolher o áudio e a qualidade.
+- **Áudio**: precisa do PipeWire (`pw-dump`, `pw-record` e `pw-link`). "Sem o Discord" também reconhece o Vesktop e outros
+  clientes. Com o Discord aberto no navegador, use "Som do PC, sem…" e escolha o navegador.
+- **Vídeo**: codificado na placa de vídeo (VA-API) pra quantas pessoas ela aguenta; o processador atende o resto. Se a
+  imagem sair com defeito, abra com `TELINHA_GPU=0` pra usar só o processador.
+- **Ainda não tem**: ponteiros por cima da tela de verdade (eles aparecem na prévia, dentro do app), receber controle
+  remoto e atualização automática (o aviso abre a página de download).
 
 ### Áudio da tela
 - **Som do PC, sem o Discord**: todo o som do PC menos o Discord (sem eco na call).
@@ -87,6 +100,7 @@ As duas primeiras precisam de Windows 11 ou Windows 10 atualizado; se não der, 
 npm install
 npm start          # rodar em modo dev
 npm run dist       # gera dist/TelinhaCafe-Setup-x.y.z.exe e dist/TelinhaCafe-x.y.z-portatil.exe
+npm run dist:linux # no Linux: gera dist/TelinhaCafe-x.y.z.AppImage
 ```
 Requisitos pra compilar: Node.js 20+ e Windows (o `native/AudioCap.exe` é compilado com o `csc.exe` do .NET Framework
 que já vem no Windows).
@@ -108,10 +122,15 @@ A chave de assinatura fica em `mobile/android/telinha-release.jks` + `keystore.p
 1. Suba `version` no `package.json` e rode `npm run dist`.
 2. `cd mobile && npm run apk` e copie o APK pra `dist/TelinhaCafe-X.Y.Z.apk`.
 3. Crie um Release no GitHub com a tag `vX.Y.Z` e anexe o instalador, o portátil e o APK.
+4. No Linux (ou WSL), rode `npm run dist:linux` e anexe também o `dist/TelinhaCafe-X.Y.Z.AppImage`.
 - `src/main.js`: processo principal (seletor de tela, capturador de áudio, camada de ponteiros)
 - `src/renderer/app.js`: salas, WebRTC em malha, UI
 - `src/renderer/annot.js` + `overlay.html`: desenho de ponteiros/riscos
 - `native/AudioCap.cs`: captura WASAPI "process loopback" (sem Discord / só um app / só uma janela)
+- `src/platform.js`, `src/audio-linux.js`, `src/linux-menu.js`: o que é só do Linux (seletor do sistema, áudio pelo PipeWire,
+  atalho no menu)
+- `src/renderer/lib/encoders.js` + `h264-fix.js`: divisão entre placa de vídeo e processador no Linux e conserto do H.264
+  das placas AMD (bug 574768145 do Chromium)
 - `build/make-icon.js`: gera o ícone a partir do logo do Fate Café (`npm run build:icon`)
 - Visual: cores, botões e fontes (Exo 2 + Open Sans, em `src/renderer/fonts`, licença OFL) seguem o site do Fate Café
 - `native/InputCtl.cs`: aplica mouse/teclado do controle remoto (SendInput)

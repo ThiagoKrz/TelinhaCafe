@@ -18,6 +18,11 @@ const PeerCtor = window.Peer || (window.peerjs && window.peerjs.Peer);
 // No APK do Android a ponte (mobile-shim.js) se identifica; lá não dá pra compartilhar a tela ainda
 // nem ser controlado, mas dá pra assistir, usar a câmera e controlar o PC dos outros.
 const IS_MOBILE = !!(window.telinha && window.telinha.platform === 'android');
+// No Linux ainda não dá pra mostrar ponteiros por cima da tela nem receber controle remoto.
+const IS_LINUX = !!(window.telinha && window.telinha.platform === 'linux');
+// Wayland: quem mostra a lista de telas e janelas é o próprio sistema, na hora de capturar.
+const SYSTEM_PICKER = !!(window.telinha && window.telinha.systemPicker);
+const SYSTEM_SOURCE_ID = 'system:picker';
 
 const DOOR_PREFIX = 'telinha-sala-';
 const PROTO = 3;
@@ -38,7 +43,7 @@ const {
   flipFirst, iceFlag, answerWaits, cleanTurn,
   cleanSignalServer, formatSignalServer, buildPeerOptions, backoffDelay,
   collectPcStats, UploadHealthMonitor, runNetworkDiagnostic,
-  splitChatLinks, isValidChatImage,
+  splitChatLinks, isValidChatImage, gpuSlots, preferCpuH264,
 } = window.TelinhaLib;
 
 // Quem bate primeiro numa conexão nova faz diferença: alguns roteadores/CGNAT trocam a porta de
@@ -144,6 +149,7 @@ const $ = (sel) => document.querySelector(sel);
 const state = {
   appVersion: '0.0.0',
   portable: false,
+  menuEntry: null,             // Linux: { available, installed } do atalho no menu de aplicativos
   name: '',
   avatar: loadPref('avatar', ''),
   clientId: getClientId(),
@@ -412,7 +418,10 @@ function updateRoom(mutate) {
 }
 
 function applyRoomEffects() {
-  if (state.peer) state.peer.options.config = { ...(state.peer.options.config || {}), iceServers: iceServers() };
+  // A porta também: senão um TURN salvo com a sala aberta não vale pra quem ainda vai entrar.
+  for (const peer of [state.peer, state.door.peer]) {
+    if (peer) peer.options.config = { ...(peer.options.config || {}), iceServers: iceServers() };
+  }
   // Eu fui bloqueado? Para o que estiver transmitindo.
   if (!canShareMe() && (state.local.screen || state.local.camera)) {
     stopScreen();
@@ -1001,7 +1010,7 @@ function renderTelemetryTable(el) {
       `${arrow} ${r.peer} (${what})`,
       res,
       r.kbps ? `${r.kbps} kbps` : '',
-      r.codec,
+      r.encoder ? `${r.codec} na ${r.encoder}` : r.codec,
       r.lossPct > 0 ? `perda ${r.lossPct}%` : '',
       r.rttMs != null ? `${r.rttMs} ms` : '',
       r.route,
@@ -1531,19 +1540,61 @@ function applySenderParams(pc, kind) {
   }
 }
 
+// Linux: a placa de vídeo atende até gpuSlots() pessoas e o processador atende o resto.
+let gpuOk = !!telinha.gpuEncode && typeof RTCRtpScriptTransform !== 'undefined';
+
+function gpuHasRoomFor(p) {
+  if (!gpuOk) return false;
+  let used = 0;
+  for (const o of state.peers.values()) if (o !== p && o.out.screen && o.out.screen.usesGpu) used += 1;
+  return used < gpuSlots(QUALITY[state.quality]);
+}
+
+// Refaz a chamada de quem passou do limite (a qualidade subiu, ou a placa parou de funcionar).
+function rebalanceEncoders() {
+  if (!telinha.gpuEncode) return;
+  let left = gpuOk ? gpuSlots(QUALITY[state.quality]) : 0;
+  for (const p of state.peers.values()) {
+    if (!p.out.screen || !p.out.screen.usesGpu) continue;
+    if (left > 0) left -= 1;
+    else callPeer(p, 'screen');
+  }
+}
+
+// Conserta o H.264 da placa de vídeo (ver lib/h264-fix.js). Um worker serve pra todos.
+let h264Worker = null;
+function repairGpuVideo(pc) {
+  if (!h264Worker) {
+    h264Worker = new Worker('lib/h264-fix.js');
+    h264Worker.onmessage = (e) => {
+      if (e.data !== 'gpu-broken' || !gpuOk) return;
+      gpuOk = false;
+      console.warn('A placa de vídeo não gerou um vídeo válido; codificando no processador.');
+      rebalanceEncoders();
+    };
+  }
+  for (const sender of pc.getSenders()) {
+    if (sender.track && sender.track.kind === 'video') sender.transform = new RTCRtpScriptTransform(h264Worker);
+  }
+}
+
 function callPeer(p, kind, retry = true, first = undefined) {
   const stream = state.local[kind];
   if (!stream || !p.ready || !state.peer || p.unsub[kind]) return;
   if (p.out[kind]) { try { p.out[kind].close(); } catch {} }
   const order = first || firstGuess(p);
+  const usesGpu = kind === 'screen' && gpuHasRoomFor(p);
+  const transform = makeSdpTransform(kbpsFor(kind));
   const call = state.peer.call(p.id, stream, {
     metadata: { room: state.code, kind, kbps: kbpsFor(kind), ice: iceFlag(order), r: retry ? undefined : 1 },
-    sdpTransform: makeSdpTransform(kbpsFor(kind)),
+    sdpTransform: telinha.gpuEncode && !usesGpu ? (sdp) => transform(preferCpuH264(sdp)) : transform,
   });
   if (!call) return;
+  call.usesGpu = usesGpu;
   p.out[kind] = call;
   const pc = call.peerConnection;
   if (pc) {
+    if (usesGpu) repairGpuVideo(pc);
     pc.addEventListener('connectionstatechange', () => {
       if (pc.connectionState === 'connected') {
         applySenderParams(pc, kind);
@@ -1703,20 +1754,49 @@ function renderHiddenBar() {
 
 /* ---------------------------------------------------------------- tela */
 
+// Com o seletor do sistema, getDisplayMedia responde antes de a pessoa escolher. Espera a primeira
+// imagem, pra só avisar a sala quando tiver o que mostrar. Se ela cancelar, a faixa termina.
+function waitSystemPicker(vt) {
+  return new Promise((resolve, reject) => {
+    const probe = document.createElement('video');
+    probe.muted = true;
+    const finish = (fn, arg) => {
+      vt.removeEventListener('ended', onEnded);
+      probe.onloadeddata = null;
+      probe.srcObject = null;
+      fn(arg);
+    };
+    const onEnded = () => finish(reject, new DOMException('Seleção cancelada', 'NotAllowedError'));
+    if (vt.readyState === 'ended') return onEnded();
+    vt.addEventListener('ended', onEnded);
+    probe.onloadeddata = () => finish(resolve);
+    probe.srcObject = new MediaStream([vt]);
+    probe.play().catch(() => {});
+  });
+}
+
 // Captura a fonte escolhida (e o áudio do sistema, se for o modo "completo").
 async function captureSource(sourceId, audioMode, q) {
-  await telinha.selectSource({ id: sourceId, audio: audioMode === 'full' });
+  const loopback = audioMode === 'full' && !IS_LINUX; // no Linux o som completo também vem do capturador
+  await telinha.selectSource({ id: sourceId, audio: loopback });
   const stream = await navigator.mediaDevices.getDisplayMedia({
     video: { width: { max: q.w }, height: { max: q.h }, frameRate: { ideal: q.fps, max: q.fps } },
-    audio: audioMode === 'full',
+    audio: loopback,
   });
   const vt = stream.getVideoTracks()[0];
+  if (SYSTEM_PICKER) await waitSystemPicker(vt);
   vt.contentHint = q.fps >= 60 ? 'motion' : 'detail';
   vt.addEventListener('ended', () => {
     const s = state.local.screen;
     if (s && s.getVideoTracks()[0] === vt) stopScreen();
   });
   return { vt, loop: stream.getAudioTracks()[0] || null };
+}
+
+function captureFailed(e) {
+  // Fechar o seletor do sistema chega aqui como permissão negada: não é erro.
+  if (SYSTEM_PICKER && e.name === 'NotAllowedError') toast('Compartilhamento cancelado.');
+  else toast('Não consegui capturar essa tela: ' + e.message, 'error');
 }
 
 function audioModeLabel(mode, appTarget) {
@@ -1737,7 +1817,7 @@ async function startScreen(sel) {
   try {
     cap = await captureSource(sel.sourceId, sel.audioMode, q);
   } catch (e) {
-    toast('Não consegui capturar essa tela: ' + e.message, 'error');
+    captureFailed(e);
     return;
   }
   const sa = await ensureScreenAudio();
@@ -1769,7 +1849,7 @@ async function switchScreen(sel) {
   try {
     cap = await captureSource(sel.sourceId, sel.audioMode, q);
   } catch (e) {
-    toast('Não consegui capturar essa tela: ' + e.message, 'error');
+    captureFailed(e);
     return;
   }
   if (state.local.screen !== stream) { cap.vt.stop(); return; }
@@ -2000,6 +2080,7 @@ async function changeLiveQuality(key) {
   for (const p of state.peers.values()) {
     if (p.out.screen && p.out.screen.peerConnection) applySenderParams(p.out.screen.peerConnection, 'screen');
   }
+  rebalanceEncoders();
   toast('Qualidade: ' + q.label);
 }
 
@@ -2115,9 +2196,9 @@ async function applyScreenAudio(sel, loopTrack) {
     if (loopTrack) loopTrack.stop();
     return false;
   }
-  if (mode === 'full') {
+  if (mode === 'full' && !IS_LINUX) {
     if (!loopTrack) {
-      toast('O Windows não entregou o áudio do sistema. Compartilhando só a imagem.', 'error');
+      toast('O sistema não entregou o áudio do sistema. Compartilhando só a imagem.', 'error');
       return false;
     }
     sa.loopTrack = loopTrack;
@@ -2140,7 +2221,7 @@ async function applyScreenAudio(sel, loopTrack) {
     node.port.postMessage(buf, [buf]);
   });
 
-  const opts = mode === 'nodiscord' ? { mode: 'nodiscord' }
+  const opts = mode === 'nodiscord' || mode === 'full' ? { mode }
     : mode === 'exclude' ? { mode: 'exclude', pid: Number(sel.excludePid) }
     : sel.appTarget === 'window' ? { mode: 'window', sourceId: sel.sourceId }
     : { mode: 'app', pid: Number(sel.appTarget) };
@@ -2154,6 +2235,8 @@ async function applyScreenAudio(sel, loopTrack) {
     toast(res.target === 'discord'
       ? 'Som do PC ligado. O Discord ficou de fora.'
       : 'Som do PC ligado. O Discord não está aberto; se abrir, ele sai do áudio automaticamente.');
+  } else if (mode === 'full') {
+    toast('Som do PC completo ligado.');
   } else if (mode === 'exclude') {
     toast('Som do PC ligado, excluindo o app escolhido.');
   } else {
@@ -2485,7 +2568,7 @@ function toggleAnnotAllow() {
 }
 
 function sharingWholeScreen() {
-  return !!(state.local.screen && state.screenSel && String(state.screenSel.sourceId).startsWith('screen:'));
+  return !!(!IS_LINUX && state.local.screen && state.screenSel && String(state.screenSel.sourceId).startsWith('screen:'));
 }
 
 // A camada por cima da tela aparece se tiver anotação liberada ou algo de controle acontecendo.
@@ -2505,7 +2588,7 @@ async function updateOverlay() {
 
 function onCtrlRequest(p) {
   if (!sharingWholeScreen() || !state.ctrlAllow) {
-    send(p, { t: 'ctrl-deny', reason: !state.ctrlAllow ? `${state.name} não está aceitando pedidos de controle.` : 'O controle só funciona quando a pessoa compartilha a tela inteira.' });
+    send(p, { t: 'ctrl-deny', reason: !state.ctrlAllow ? `${state.name} não está aceitando pedidos de controle.` : (IS_LINUX ? `${state.name} está no Linux, que ainda não aceita controle remoto.` : 'O controle só funciona quando a pessoa compartilha a tela inteira.') });
     return;
   }
   if (state.ctrl.granted === p.id) { send(p, { t: 'ctrl-grant' }); return; }
@@ -3816,10 +3899,20 @@ function renderSettings() {
     prefs.appendChild(switchRow('Deixar os amigos apontarem na minha tela', 'Ponteiro, marcações e riscos em cima da tela que você compartilha.', state.annotAllow, (v) => {
       if (v !== state.annotAllow) toggleAnnotAllow();
     }));
+  }
+  if (!IS_MOBILE && !IS_LINUX) {
     prefs.appendChild(switchRow('Permitir pedidos de controle da minha tela', 'Os amigos podem pedir pra usar seu mouse e teclado. Você sempre precisa aceitar, e Ctrl+Alt+X corta na hora.', state.ctrlAllow, toggleCtrlAllow));
     prefs.appendChild(switchRow('Mostrar reações por cima da tela', 'Mostra os emojis que os amigos mandam na camada transparente sobre o seu monitor.', state.overlayReactions, (v) => {
       state.overlayReactions = v;
       savePref('overlayReactions', v ? '1' : '0');
+    }));
+  }
+  if (state.menuEntry && state.menuEntry.available) {
+    prefs.appendChild(switchRow('Mostrar no menu de aplicativos', 'Cria um atalho pro Telinha e faz os links telinha:// abrirem aqui.', state.menuEntry.installed, async (v) => {
+      state.menuEntry = await telinha.menuEntry(v);
+      if (state.menuEntry.error) toast('Não deu pra mudar o atalho: ' + state.menuEntry.error, 'error');
+      else toast(state.menuEntry.installed ? 'Telinha adicionado ao menu de aplicativos.' : 'Telinha removido do menu de aplicativos.');
+      renderSettings();
     }));
   }
   body.appendChild(prefs);
@@ -4122,13 +4215,20 @@ async function openPicker(mode = 'start') {
     opt.querySelector('input').disabled = !probe.ok;
     opt.classList.toggle('disabled', !probe.ok);
   }
+  if (IS_LINUX) {
+    const full = document.querySelector('input[name=audioMode][value=full]');
+    full.disabled = !probe.ok;
+    full.closest('.radio').classList.toggle('disabled', !probe.ok);
+  }
   $('#noDiscordHint').textContent = probe.ok
     ? 'Todo mundo ouve o PC, menos a call. Sem eco.'
+    : IS_LINUX ? probe.error
     : 'Indisponível neste Windows (precisa de Windows 11 ou Windows 10 atualizado).';
 
   const prev = mode === 'switch' && state.screenSel ? state.screenSel : null;
   let audioMode = prev ? prev.audioMode : loadPref('audioMode', probe.ok ? 'nodiscord' : 'none');
   if ((audioMode === 'nodiscord' || audioMode === 'exclude' || audioMode === 'app') && !probe.ok) audioMode = 'none';
+  if (audioMode === 'full' && IS_LINUX && !probe.ok) audioMode = 'none';
   document.querySelector(`input[name=audioMode][value=${audioMode}]`).checked = true;
 
   $('#qualitySelect').value = state.quality;
@@ -4149,7 +4249,7 @@ async function loadAudioApps(keep) {
 
 function renderAppOptions(current) {
   const sel = $('#appSelect');
-  const isWindow = picker.selected && picker.selected.startsWith('window:');
+  const isWindow = !IS_LINUX && picker.selected && picker.selected.startsWith('window:');
   sel.innerHTML = '';
   if (isWindow) {
     const o = document.createElement('option');
@@ -4197,6 +4297,14 @@ function renderAppOptions(current) {
 function renderSources() {
   const grid = $('#sourceGrid');
   grid.innerHTML = '';
+  $('#picker .tabs').classList.toggle('hidden', SYSTEM_PICKER);
+  grid.classList.toggle('system', SYSTEM_PICKER);
+  if (SYSTEM_PICKER) {
+    grid.innerHTML = '<p class="muted">Ao continuar, o sistema pergunta qual tela ou janela você quer mostrar.</p>';
+    picker.selected = SYSTEM_SOURCE_ID;
+    $('#pickerShare').disabled = false;
+    return;
+  }
   const list = picker.sources.filter((s) => (picker.tab === 'screen') === s.isScreen);
   if (!list.length) {
     grid.innerHTML = '<p class="muted">Nada encontrado.</p>';
@@ -4244,6 +4352,9 @@ function updateQualityHint() {
   $('#qualityHint').textContent = viewers > 0
     ? `Usa ~${per} Mbps de upload por pessoa assistindo (${viewers} agora ≈ ${(per * viewers).toFixed(1)} Mbps).`
     : `Usa ~${per} Mbps de upload por pessoa assistindo.`;
+  if (telinha.gpuEncode && viewers > gpuSlots(q) + 1 && q.fps >= 60) {
+    $('#qualityHint').textContent += ' Com tanta gente assistindo, 1080p · 30 fps pesa bem menos no seu PC.';
+  }
 }
 
 function closePicker() {
@@ -4287,6 +4398,7 @@ async function init() {
     const info = await telinha.appInfo();
     state.appVersion = info.version;
     state.portable = info.portable;
+    if (IS_LINUX) state.menuEntry = await telinha.menuEntry();
   } catch {}
   $('#versionText').textContent = 'v' + state.appVersion;
 

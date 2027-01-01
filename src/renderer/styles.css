@@ -283,6 +283,7 @@ select option { background: var(--panel); }
   flex: 1; overflow-y: auto; padding: 16px 20px; min-height: 180px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; align-content: start;
 }
+.source-grid.system { display: block; min-height: 0; flex: none; }
 .source {
   display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: var(--radius);
   border: 2px solid transparent; background: var(--deep); cursor: pointer; text-align: left;

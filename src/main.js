@@ -2,6 +2,22 @@ const { app, BrowserWindow, ipcMain, desktopCapturer, session, clipboard, native
 const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
+const { usesSystemPicker, nextSystemPickerSource, mergeFeatures, pickUpdateAsset } = require('./platform');
+const linuxAudio = require('./audio-linux');
+const linuxMenu = require('./linux-menu');
+
+const IS_LINUX = process.platform === 'linux';
+const APPIMAGE = IS_LINUX && app.isPackaged ? process.env.APPIMAGE : null; // caminho do AppImage aberto
+const MENU_ICON = path.join(__dirname, 'renderer', 'icon.png');
+const SYSTEM_PICKER = usesSystemPicker(process.platform, process.env);
+
+// No Linux, a codificação na placa de vídeo (VA-API) precisa ser ativada no Chromium. O defeito dele
+// com placas AMD é corrigido em renderer/lib/h264-fix.js. TELINHA_GPU=0 usa só o processador.
+const GPU_ENCODE = IS_LINUX && process.env.TELINHA_GPU !== '0';
+if (GPU_ENCODE) {
+  app.commandLine.appendSwitch('enable-features', mergeFeatures(
+    app.commandLine.getSwitchValue('enable-features'), ['AcceleratedVideoEncoder', 'VaapiVideoEncoder']));
+}
 
 // Os dados do app (nome, foto, chaves de host) ficam sempre em %APPDATA%\Telinha, mesmo com o
 // produto agora chamado "Telinha Café": assim quem atualiza não perde nada.
@@ -15,6 +31,8 @@ let trayState = { sharing: false, paused: false, controlling: false };
 let overlayWin = null;       // camada transparente com os ponteiros dos amigos, por cima da tela compartilhada
 let pendingShare = null;     // { id, audio } escolhido no seletor, usado pelo getDisplayMedia
 let audioProc = null;
+let linuxCapture = null;     // captura de áudio no Linux: { stop }
+let audioSeq = 0;            // invalida as capturas pedidas antes da atual
 let pendingDeepLink = null;
 
 function extractRoomCodeFromArgs(argv) {
@@ -107,6 +125,10 @@ function createWindow() {
       sandbox: true,
       backgroundThrottling: false,
       autoplayPolicy: 'no-user-gesture-required',
+      additionalArguments: [
+        ...(SYSTEM_PICKER ? ['--telinha-system-picker'] : []),
+        ...(GPU_ENCODE ? ['--telinha-gpu-encode'] : []),
+      ],
     },
   });
   win.removeMenu();
@@ -166,9 +188,9 @@ function updateTrayMenu() {
 }
 
 function ensureTray() {
-  if (tray || process.platform !== 'win32') return;
+  if (tray || (process.platform !== 'win32' && !IS_LINUX)) return;
   try {
-    const icon = nativeImage.createFromPath(path.join(__dirname, 'renderer', 'icon.png')).resize({ width: 16, height: 16 });
+    const icon = nativeImage.createFromPath(path.join(__dirname, 'renderer', 'icon.png')).resize(IS_LINUX ? { width: 32, height: 32 } : { width: 16, height: 16 });
     tray = new Tray(icon);
     tray.on('click', () => {
       if (!win) return;
@@ -182,7 +204,9 @@ function ensureTray() {
 
 app.whenReady().then(() => {
   try {
-    if (app.isPackaged) app.setAsDefaultProtocolClient('telinha');
+    // No Linux os links telinha:// dependem da entrada no menu (ver linux-menu.js).
+    if (APPIMAGE) linuxMenu.refresh(APPIMAGE, MENU_ICON);
+    else if (app.isPackaged && !IS_LINUX) app.setAsDefaultProtocolClient('telinha');
   } catch {}
   // getDisplayMedia no renderer cai aqui; entregamos a fonte escolhida no nosso seletor.
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
@@ -190,11 +214,12 @@ app.whenReady().then(() => {
     pendingShare = null;
     try {
       if (!sel) return callback({});
+      if (SYSTEM_PICKER) return callback({ video: nextSystemPickerSource() });
       const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
       const source = sources.find((s) => s.id === sel.id);
       if (!source) return callback({});
       const streams = { video: source };
-      if (sel.audio) streams.audio = 'loopback';
+      if (sel.audio && !IS_LINUX) streams.audio = 'loopback';
       callback(streams);
     } catch {
       callback({});
@@ -225,12 +250,26 @@ function sendToRenderer(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
 
+ipcMain.handle('menu-entry', (_e, on) => {
+  if (!APPIMAGE) return { available: false };
+  try {
+    if (on === true) {
+      linuxMenu.install(APPIMAGE, MENU_ICON);
+      app.setAsDefaultProtocolClient('telinha');
+    } else if (on === false) linuxMenu.remove();
+    return { available: true, installed: linuxMenu.isInstalled() };
+  } catch (e) {
+    return { available: true, installed: linuxMenu.isInstalled(), error: (e && e.message) || 'falhou' };
+  }
+});
+
 ipcMain.handle('app-info', () => ({
   version: app.getVersion(),
   portable: !!process.env.PORTABLE_EXECUTABLE_DIR,
 }));
 
 ipcMain.handle('get-sources', async () => {
+  if (SYSTEM_PICKER) return []; // listar aqui já abriria o seletor do sistema
   const sources = await desktopCapturer.getSources({
     types: ['screen', 'window'],
     thumbnailSize: { width: 320, height: 180 },
@@ -282,6 +321,7 @@ ipcMain.handle('copy-image', (_e, dataUrl) => {
 let probeResult = null;
 ipcMain.handle('probe-audio', () => {
   if (probeResult) return probeResult;
+  if (IS_LINUX) return (probeResult = linuxAudio.probe());
   probeResult = new Promise((resolve) => {
     const exe = helperPath();
     if (process.platform !== 'win32' || !fs.existsSync(exe)) {
@@ -297,7 +337,9 @@ ipcMain.handle('probe-audio', () => {
 });
 
 // Programas com sessão de áudio (pra opção "só o som de um app").
+const ownPids = () => new Set(app.getAppMetrics().map((m) => m.pid));
 ipcMain.handle('list-audio-apps', () => new Promise((resolve) => {
+  if (IS_LINUX) return linuxAudio.listApps(ownPids()).then(resolve, () => resolve([]));
   const exe = helperPath();
   if (!fs.existsSync(exe)) return resolve([]);
   execFile(exe, ['--list-sessions', '--self-pid', String(process.pid)], { timeout: 10000, windowsHide: true, encoding: 'utf8' }, async (_err, stdout) => {
@@ -318,6 +360,11 @@ ipcMain.handle('list-audio-apps', () => new Promise((resolve) => {
 }));
 
 function stopAudio() {
+  audioSeq += 1;
+  if (linuxCapture) {
+    linuxCapture.stop();
+    linuxCapture = null;
+  }
   if (audioProc) {
     try { audioProc.stdin.end(); } catch {}
     try { audioProc.kill(); } catch {}
@@ -326,8 +373,29 @@ function stopAudio() {
 }
 
 // opts: { mode: 'nodiscord' } | { mode: 'app', pid } | { mode: 'window', sourceId: 'window:HWND:0' }
+async function startLinuxAudio(opts) {
+  const seq = audioSeq;
+  try {
+    const res = await linuxAudio.start({ mode: String(opts.mode), pid: Number(opts.pid) || 0 }, {
+      onData: (buf) => { if (seq === audioSeq) sendToRenderer('audio-data', buf); },
+      onStatus: (st) => { if (seq === audioSeq) sendToRenderer('audio-status', st); },
+      getOwnPids: ownPids,
+    });
+    if (!res.ok) return res;
+    if (seq !== audioSeq) {
+      res.stop();
+      return { ok: false, error: 'cancelado' };
+    }
+    linuxCapture = res;
+    return { ok: true, target: res.target };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'falhou' };
+  }
+}
+
 ipcMain.handle('audio-start', (_e, opts = {}) => {
   stopAudio();
+  if (IS_LINUX) return startLinuxAudio(opts);
   return new Promise((resolve) => {
     const exe = helperPath();
     if (!fs.existsSync(exe)) return resolve({ ok: false, error: 'AudioCap.exe não encontrado' });
@@ -410,6 +478,7 @@ async function displayFor(sourceId) {
 // Mostra a camada por cima do monitor que está sendo compartilhado.
 let overlaySource = null;
 ipcMain.handle('overlay-show', async (_e, sourceId) => {
+  if (IS_LINUX) return false; // sem setContentProtection no Linux, os ponteiros sairiam em dobro na transmissão
   if (overlayWin && !overlayWin.isDestroyed() && overlaySource === sourceId) return true;
   hideOverlay();
   const display = await displayFor(sourceId);
@@ -577,9 +646,7 @@ ipcMain.handle('check-update', async () => {
     const latest = String(data.tag_name || '').replace(/^v/i, '');
     const hasUpdate = latest && cmpSemver(latest, current) > 0;
     const assets = Array.isArray(data.assets) ? data.assets : [];
-    const wanted = portable
-      ? assets.find((a) => /portatil\.exe$/i.test(a.name || ''))
-      : assets.find((a) => /Setup.*\.exe$/i.test(a.name || ''));
+    const wanted = pickUpdateAsset(assets, { platform: process.platform, portable });
     return {
       ok: true,
       hasUpdate,
@@ -588,7 +655,7 @@ ipcMain.handle('check-update', async () => {
       releaseUrl: data.html_url || 'https://github.com/ThiagoKrz/TelinhaCafe/releases/latest',
       downloadUrl: wanted ? wanted.browser_download_url : null,
       assetName: wanted ? wanted.name : null,
-      canAutoInstall: !portable && !!(wanted && wanted.browser_download_url),
+      canAutoInstall: !IS_LINUX && !portable && !!(wanted && wanted.browser_download_url),
     };
   } catch (e) {
     return { ok: false, error: e && e.name === 'AbortError' ? 'timeout' : (e && e.message) || 'falhou', current };
@@ -601,7 +668,7 @@ let updating = false;
 ipcMain.handle('install-update', async (_e, { downloadUrl, assetName, releaseUrl } = {}) => {
   if (updating) return { ok: false, error: 'Atualização já em andamento.' };
   const portable = !!process.env.PORTABLE_EXECUTABLE_DIR;
-  if (portable || !downloadUrl || !/^https:\/\/github\.com\/ThiagoKrz\/TelinhaCafe\//i.test(downloadUrl)) {
+  if (IS_LINUX || portable || !downloadUrl || !/^https:\/\/github\.com\/ThiagoKrz\/TelinhaCafe\//i.test(downloadUrl)) {
     const target = downloadUrl || releaseUrl || 'https://github.com/ThiagoKrz/TelinhaCafe/releases/latest';
     if (/^https:\/\//i.test(target)) shell.openExternal(target);
     return { ok: true, openedBrowser: true };

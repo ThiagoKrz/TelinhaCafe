@@ -4,6 +4,7 @@
   "version": "1.4.0",
   "description": "Telinha Café: compartilhamento de tela e câmera P2P para grupos de amigos, no estilo Fate Café",
   "main": "src/main.js",
+  "desktopName": "telinha-cafe.desktop",
   "author": "Thiago Krauzer",
   "license": "MIT",
   "private": true,
@@ -17,7 +18,8 @@
     "test": "node --test test/*.test.js",
     "build:native": "powershell -ExecutionPolicy Bypass -File native/build.ps1",
     "build:icon": "electron build/make-icon.js",
-    "dist": "npm run build:native && electron-builder --win --x64"
+    "dist": "npm run build:native && electron-builder --win --x64",
+    "dist:linux": "electron-builder --linux AppImage --x64"
   },
   "dependencies": {
     "peerjs": "^1.5.5"
@@ -40,16 +42,6 @@
       "package.json",
       "node_modules/peerjs/dist/peerjs.min.js"
     ],
-    "extraResources": [
-      {
-        "from": "native/AudioCap.exe",
-        "to": "AudioCap.exe"
-      },
-      {
-        "from": "native/InputCtl.exe",
-        "to": "InputCtl.exe"
-      }
-    ],
     "win": {
       "target": [
         {
@@ -65,10 +57,45 @@
           ]
         }
       ],
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "native/AudioCap.exe",
+          "to": "AudioCap.exe"
+        },
+        {
+          "from": "native/InputCtl.exe",
+          "to": "InputCtl.exe"
+        }
+      ]
     },
     "portable": {
       "artifactName": "TelinhaCafe-${version}-portatil.exe"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png",
+      "category": "Network",
+      "syncDesktopName": true,
+      "synopsis": "Compartilhamento de tela e câmera entre amigos",
+      "protocols": [
+        {
+          "name": "Telinha Café",
+          "schemes": [
+            "telinha"
+          ]
+        }
+      ]
+    },
+    "appImage": {
+      "artifactName": "TelinhaCafe-${version}.AppImage"
     },
     "electronLanguages": [
       "pt-BR",

@@ -11,6 +11,118 @@ const keymap = require('../src/renderer/lib/keymap.js');
 const net = require('../src/renderer/lib/net.js');
 const stats = require('../src/renderer/lib/stats.js');
 const chatUtils = require('../src/renderer/lib/chat-utils.js');
+const platform = require('../src/platform.js');
+const { fixKeyFrame } = require('../src/renderer/lib/h264-fix.js');
+
+const linuxAudio = require('../src/audio-linux.js');
+
+test('audio-linux: escolhe os apps certos e liga só o que falta', () => {
+  const T = 'PipeWire:Interface:';
+  const node = (id, props, state = 'running') => ({ id, type: T + 'Node', info: { state, props: { 'media.class': 'Stream/Output/Audio', ...props } } });
+  const port = (id, n, ch, direction = 'output') => ({ id, type: T + 'Port', info: { direction, props: { 'node.id': n, 'audio.channel': ch } } });
+  const app = (name, pid, exe = name) => ({ 'application.name': name, 'application.process.binary': exe, 'application.process.id': pid });
+  const objs = [
+    node(10, app('vesktop', 100)), port(11, 10, 'FL'), port(12, 10, 'FR'),
+    node(20, app('Spotify', 200)), port(21, 20, 'FL'), port(22, 20, 'FR'),
+    { id: 29, type: T + 'Client', info: { props: app('Firefox', 300) } },
+    node(30, { 'node.name': 'Firefox', 'client.id': 29 }, 'idle'), port(31, 30, 'MONO'),
+    node(40, app('Chromium', 400, 'electron')), port(41, 40, 'FL'),
+    node(50, app('WEBRTC VoiceEngine', 500, 'electron')),
+    node(60, { 'node.name': 'ee_output', 'node.link-group': 'x' }),
+    node(70, { 'media.class': 'Stream/Input/Audio', 'node.name': 'rec' }), port(71, 70, 'FL', 'input'), port(72, 70, 'FR', 'input'),
+    { id: 90, type: T + 'Link', info: { 'output-port-id': 21, 'input-port-id': 71 } },
+  ];
+  const s = linuxAudio.listStreams(objs);
+  assert.deepEqual(s.map((x) => [x.name, x.pid, x.isCall, x.active]), [['vesktop', 100, true, true], ['Spotify', 200, false, true], ['Firefox', 300, false, false], ['Chromium', 400, false, true], ['WEBRTC VoiceEngine', 500, true, true]]);
+  const pick = (mode, target) => linuxAudio.pickStreams(s, { mode, target, ownPids: new Set([400]) }).map((x) => x.id);
+  assert.deepEqual(pick('nodiscord'), [20, 30]);
+  assert.deepEqual(pick('full'), [10, 20, 30, 50]);
+  assert.deepEqual(pick('app', { pid: 999, name: 'Spotify', exe: 'Spotify' }), [20]); // reaberto com outro PID
+  assert.deepEqual(pick('app', null), []);
+  assert.deepEqual(pick('exclude', { pid: 200 }), [10, 30, 50]);
+  const links = linuxAudio.missingLinks(objs, linuxAudio.pickStreams(s, { mode: 'nodiscord', ownPids: new Set([400]) }), 70);
+  assert.deepEqual(links, ['22:72', '31:71', '31:72']);
+
+  let last;
+  const feed = linuxAudio.createDumpParser((o) => { last = o; });
+  const text = JSON.stringify([{ id: 1, info: { a: 1 } }, { id: 2, info: {} }], null, 2) + '\n';
+  feed(text.slice(0, 20));
+  assert.equal(last, undefined);
+  feed(text.slice(20) + JSON.stringify([{ id: 2, info: null }], null, 2) + '\n');
+  assert.deepEqual(last.map((o) => o.id), [1]);
+});
+
+const os = require('node:os');
+const linuxMenu = require('../src/linux-menu.js');
+
+test('linux-menu: cria, atualiza e remove só o próprio atalho', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'telinha-menu-'));
+  const icon = path.join(__dirname, '..', 'src', 'renderer', 'icon.png');
+  const file = linuxMenu.paths(base).desktop;
+  try {
+    linuxMenu.refresh('/a/v1.AppImage', icon, base);
+    assert.equal(fs.existsSync(file), false); // não cria sem a pessoa pedir
+    linuxMenu.install('/a/v1.AppImage', icon, base);
+    assert.equal(linuxMenu.isInstalled(base), true);
+    linuxMenu.refresh('/a/v2.AppImage', icon, base);
+    assert.match(fs.readFileSync(file, 'utf8'), /^Exec="\/a\/v2\.AppImage" %U$/m);
+    linuxMenu.remove(base);
+    assert.equal(fs.existsSync(file), false);
+    fs.writeFileSync(file, '[Desktop Entry]\nName=Meu\n');
+    assert.throws(() => linuxMenu.install('/a/v2.AppImage', icon, base));
+    linuxMenu.remove(base);
+    assert.equal(fs.existsSync(file), true);
+  } finally {
+    fs.rmSync(base, { recursive: true });
+  }
+  assert.match(linuxMenu.desktopEntry('/a b/100%$x.AppImage'), /^Exec="\/a b\/100%%\\\\\$x\.AppImage" %U$/m);
+  assert.deepEqual(linuxAudio.systemEnv({ APPDIR: '/tmp/.mount', LD_LIBRARY_PATH: '/tmp/.mount/usr/lib' }), { APPDIR: '/tmp/.mount' });
+  assert.equal(require('../package.json').desktopName, 'telinha-cafe.desktop');
+});
+
+const { gpuSlots, preferCpuH264 } = require('../src/renderer/lib/encoders.js');
+
+test('encoders: limite da placa de vídeo e oferta só pro processador', () => {
+  assert.equal(gpuSlots({ w: 1920, h: 1080, fps: 60 }), 2);
+  assert.equal(gpuSlots({ w: 1920, h: 1080, fps: 30 }), 4);
+  assert.equal(gpuSlots({ w: 2560, h: 1440, fps: 60 }), 1);
+  const sdp = ['m=video 9 UDP/TLS/RTP/SAVPF 96 102 103 104 105', 'a=rtpmap:96 VP8/90000',
+    'a=rtpmap:102 H264/90000', 'a=fmtp:102 packetization-mode=1;profile-level-id=42001f', 'a=rtpmap:103 rtx/90000', 'a=fmtp:103 apt=102',
+    'a=rtpmap:104 H264/90000', 'a=fmtp:104 packetization-mode=0;profile-level-id=42001f', 'a=rtpmap:105 rtx/90000', 'a=fmtp:105 apt=104', ''].join('\r\n');
+  const out = preferCpuH264(sdp);
+  assert.match(out, /^m=video 9 UDP\/TLS\/RTP\/SAVPF 96 104 105\r\n/);
+  assert.doesNotMatch(out, /:10[23] /);
+  const only1 = sdp.replace('packetization-mode=0', 'packetization-mode=1');
+  assert.equal(preferCpuH264(only1), only1);
+});
+
+test('h264-fix: SPS/PPS voltam pra frente do quadro-chave', () => {
+  const sps = [0, 0, 0, 1, 0x67, 1, 2], pps = [0, 0, 0, 1, 0x68, 3], idr = [0, 0, 0, 1, 0x65, 9, 8, 7], idr2 = [0, 0, 1, 0x65, 6];
+  const good = new Uint8Array([...sps, ...pps, ...idr]);
+  assert.equal(fixKeyFrame(good), good);
+  assert.deepEqual([...fixKeyFrame(new Uint8Array([...idr, ...sps, ...pps]))], [...good]);
+  assert.deepEqual([...fixKeyFrame(new Uint8Array([...idr, ...idr2, ...sps, ...pps]))], [...sps, ...pps, ...idr, ...idr2]);
+  assert.equal(fixKeyFrame(new Uint8Array([21, 245, 192, ...sps, ...pps])), null);
+  assert.equal(fixKeyFrame(new Uint8Array(idr)), null);
+  assert.equal(fixKeyFrame(new Uint8Array()), null);
+});
+
+test('platform: seletor do sistema só no Wayland, recursos e arquivo de atualização', () => {
+  const way = { XDG_SESSION_TYPE: 'wayland', WAYLAND_DISPLAY: 'wayland-0' };
+  assert.equal(platform.usesSystemPicker('linux', way), true);
+  assert.equal(platform.usesSystemPicker('linux', { XDG_SESSION_TYPE: 'x11', DISPLAY: ':0' }), false);
+  assert.equal(platform.usesSystemPicker('win32', way), false);
+
+  assert.notEqual(platform.nextSystemPickerSource().id, platform.nextSystemPickerSource().id);
+
+  assert.equal(platform.mergeFeatures('', ['A', 'B']), 'A,B');
+  assert.equal(platform.mergeFeatures('X,A', ['A', 'B']), 'X,A,B');
+
+  const win = [{ name: 'TelinhaCafe-1.4.0-portatil.exe' }, { name: 'TelinhaCafe-1.4.0.apk' }, { name: 'TelinhaCafe-Setup-1.4.0.exe' }];
+  assert.equal(platform.pickUpdateAsset(win, { platform: 'win32', portable: false }).name, 'TelinhaCafe-Setup-1.4.0.exe');
+  assert.equal(platform.pickUpdateAsset(win, { platform: 'win32', portable: true }).name, 'TelinhaCafe-1.4.0-portatil.exe');
+  assert.equal(platform.pickUpdateAsset(win, { platform: 'linux', portable: false }), null);
+});
 
 test('prefs: memória segura, JSON corrompido e sanitização', () => {
   prefs.savePref('testKey', 'valor123');
